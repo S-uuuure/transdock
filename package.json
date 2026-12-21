@@ -1,0 +1,12 @@
+{
+  "name": "transdock-monorepo",
+  "private": true,
+  "description": "TransDock — Privacy-first local-first universal file conversion & compression workbench",
+  "scripts": {
+    "dev": "npm --prefix apps/web run dev",
+    "build": "npm --prefix apps/web run build",
+    "preview": "npm --prefix apps/web run preview",
+    "start:local": "node scripts/local-server.mjs",
+    "dev:gateway": "npm --prefix apps/gateway run dev"
+  }
+}

@@ -1,0 +1,62 @@
+name: Build Standalone Executables & Portable Zip
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build frontend dist
+        run: |
+          npm --prefix apps/web install
+          npm --prefix apps/web run build
+
+      - name: Embed dist into Go launcher
+        run: |
+          rm -rf cmd/launcher/webdist/*
+          cp -r apps/web/dist/* cmd/launcher/webdist/
+
+      - name: Build single-file executables (Windows / macOS / Linux)
+        working-directory: cmd/launcher
+        run: |
+          mkdir -p ../../release-artifacts
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../../release-artifacts/transdock-windows-amd64.exe .
+          GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o ../../release-artifacts/transdock-macos-arm64 .
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../../release-artifacts/transdock-linux-amd64 .
+
+      - name: Package Portable One-Click Script Zip
+        run: |
+          mkdir -p portable/apps/web/dist portable/scripts
+          cp -r apps/web/dist/* portable/apps/web/dist/
+          cp scripts/local-server.mjs portable/scripts/
+          cp "一键启动.bat" portable/
+          cp start.sh portable/
+          chmod +x portable/start.sh
+          (cd portable && zip -r ../release-artifacts/TransDock-Portable-OneClick.zip .)
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

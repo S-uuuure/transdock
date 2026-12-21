@@ -1,0 +1,36 @@
+services:
+  # Stateless LibreOffice + Chromium Office-to-PDF container (zero persistent volumes)
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=512M,mode=1777
+    command:
+      - "gotenberg"
+      - "--api-timeout=30s"
+      - "--libreoffice-auto-start=true"
+    networks:
+      - transdock-internal
+
+  # Minimalist ephemeral streaming gateway (rate limit, size guard, CORS, zero disk write)
+  gateway:
+    build:
+      context: ./apps/gateway
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - GOTENBERG_URL=http://gotenberg:3000
+      - MAX_UPLOAD_MB=30
+      - RATE_LIMIT_RPM=20
+    depends_on:
+      - gotenberg
+    networks:
+      - transdock-internal
+
+networks:
+  transdock-internal:
+    driver: bridge
