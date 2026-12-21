@@ -1,8 +1,7 @@
 # TransDock — 隐私优先的极简单框本地文件转换工坊
 
 > **零上传 · 拖入即自动识别 · 开箱即离线**  
-> 🌐 **在线 Demo（免费托管，纯浏览器本地运行）**：[https://s-uuuure.github.io/transdock/](https://s-uuuure.github.io/transdock/)  
-> *(在 GitHub 仓库 `Settings -> Pages -> Source` 选择 `GitHub Actions` 后自动生效，无需租服务器)*
+> 🌐 **在线 Demo**：[https://s-uuuure.github.io/transdock/](https://s-uuuure.github.io/transdock/)
 
 TransDock 采用 **「一个拖拽框 + 自动识别目标格式」** 的极简设计：把图片、音频、视频、PDF 或 Word 拖进来，无需翻找模块菜单，页面会自动识别类型并在下方直接弹出对应的格式转换按钮。
 
