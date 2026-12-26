@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   html,
@@ -7,6 +8,12 @@
       "Microsoft YaHei", "Helvetica Neue", sans-serif;
     background-color: #f8fafc;
     color: #0f172a;
+  }
+
+  html.dark,
+  html.dark body {
+    background-color: #020617;
+    color: #f1f5f9;
   }
 
   code,
@@ -20,6 +27,10 @@
 .bg-dot-grid {
   background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
   background-size: 20px 20px;
+}
+
+.dark .bg-dot-grid {
+  background-image: radial-gradient(#334155 1px, transparent 1px);
 }
 
 /* Subtle custom scrollbars */
@@ -38,6 +49,13 @@
   background: #94a3b8;
 }
 
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
 /* Embedded docx-preview scaling */
 .transdock-docx-preview .docx-wrapper {
   background: #f1f5f9 !important;
@@ -45,6 +63,9 @@
   display: flex;
   flex-direction: column;
   align-items: center;
+}
+.dark .transdock-docx-preview .docx-wrapper {
+  background: #0f172a !important;
 }
 .transdock-docx-preview .docx-wrapper > section.docx {
   box-shadow: 0 2px 12px rgba(15, 23, 42, 0.08) !important;

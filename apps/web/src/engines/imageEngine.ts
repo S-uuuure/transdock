@@ -63,7 +63,7 @@ function encodeCanvasToBmp(canvas: HTMLCanvasElement): Blob {
 }
 
 function renderToCanvas(
-  source: HTMLImageElement,
+  source: CanvasImageSource,
   width: number,
   height: number,
   fillWhiteBg: boolean
@@ -114,25 +114,37 @@ export async function processImageTask(
   signal: AbortSignal
 ): Promise<ImageProcessResult> {
   const ext = file.name.split('.').pop()?.toLowerCase() || '';
-  if (ext === 'heic' || ext === 'heif') {
-    throw new Error(
-      '检测到苹果 HEIC 格式：当前演示版已预留 libheif-js WASM 解码管线接口，接入 WASM 后即可零上传解码。'
-    );
-  }
+  const isHeic = ext === 'heic' || ext === 'heif' || file.type === 'image/heic' || file.type === 'image/heif';
 
-  onProgress(12, '解码源图像...');
-  const url = URL.createObjectURL(file);
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('无法解码该图像文件，请确认文件未损坏'));
-    el.src = url;
-  }).finally(() => URL.revokeObjectURL(url));
+  let source: CanvasImageSource;
+  let naturalWidth: number;
+  let naturalHeight: number;
+
+  if (isHeic) {
+    onProgress(15, '加载 libheif-js WASM 解码 HEIC...');
+    const { decodeHeicToCanvas } = await import('./heicDecoder');
+    const decoded = await decodeHeicToCanvas(file);
+    source = decoded.canvas;
+    naturalWidth = decoded.width;
+    naturalHeight = decoded.height;
+  } else {
+    onProgress(12, '解码源图像...');
+    const url = URL.createObjectURL(file);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('无法解码该图像文件，请确认文件未损坏'));
+      el.src = url;
+    }).finally(() => URL.revokeObjectURL(url));
+    source = img;
+    naturalWidth = img.naturalWidth;
+    naturalHeight = img.naturalHeight;
+  }
 
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-  let targetW = img.naturalWidth;
-  let targetH = img.naturalHeight;
+  let targetW = naturalWidth;
+  let targetH = naturalHeight;
 
   if (options.maxDimension && Math.max(targetW, targetH) > options.maxDimension) {
     const ratio = options.maxDimension / Math.max(targetW, targetH);
@@ -157,15 +169,16 @@ export async function processImageTask(
         : options.qualityPreset === 'hd'
         ? 0.92
         : options.quality;
-    const canvas = renderToCanvas(img, targetW, targetH, fillWhite);
+    const canvas = renderToCanvas(source, targetW, targetH, fillWhite);
     const { blob, actualMime } = await encodeCanvas(canvas, options.targetFormat, q);
     const outExt =
       actualMime === options.targetFormat ? options.targetExt : MIME_TO_EXT[actualMime];
+    const enginePrefix = isHeic ? 'libheif-js WASM 解码 · ' : '';
     onProgress(100, '完成');
     return {
       blob,
       outputName: replaceExtension(file.name, outExt),
-      engineUsed: options.stripExif ? '本地极速转码 · 已清除 EXIF' : '本地极速转码',
+      engineUsed: `${enginePrefix}${options.stripExif ? '本地极速转码 · 已清除 EXIF' : '本地极速转码'}`,
       finalWidth: targetW,
       finalHeight: targetH,
       finalQuality: q,
@@ -185,7 +198,7 @@ export async function processImageTask(
   // Allow up to 5 progressive downscale passes if even min quality exceeds redline
   for (let scalePass = 0; scalePass < 6; scalePass++) {
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-    const canvas = renderToCanvas(img, currentW, currentH, fillWhite);
+    const canvas = renderToCanvas(source, currentW, currentH, fillWhite);
 
     if (!isLossy) {
       iterations++;
@@ -236,11 +249,14 @@ export async function processImageTask(
   }
 
   const outExt = bestMime === options.targetFormat ? options.targetExt : MIME_TO_EXT[bestMime];
+  const enginePrefix = isHeic ? 'libheif-js WASM 解码 · ' : '';
   onProgress(100, '精准达标');
   return {
     blob: bestBlob!,
     outputName: replaceExtension(file.name, outExt),
-    engineUsed: `二分搜索画质 (${iterations}轮) · ${options.stripExif ? '已剥离 EXIF' : '保留原图信息'}`,
+    engineUsed: `${enginePrefix}二分搜索画质 (${iterations}轮) · ${
+      options.stripExif ? '已剥离 EXIF' : '保留原图信息'
+    }`,
     finalWidth: currentW,
     finalHeight: currentH,
     finalQuality: bestQuality,

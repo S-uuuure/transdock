@@ -94,6 +94,7 @@ export interface OfflinePackageState {
   version: string;
   status: 'not-cached' | 'downloading' | 'cached';
   progress: number;
+  progressNote?: string;
   cachedAt?: string;
 }
 
