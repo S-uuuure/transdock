@@ -5,6 +5,23 @@ export async function probeFileMetadata(
   category: FileCategory
 ): Promise<{ metadata: FileMetadata; pdfPages?: PdfPageItem[] }> {
   if (category === 'image') {
+    if (/\.(heic|heif)$/i.test(file.name) || file.type === 'image/heic' || file.type === 'image/heif') {
+      try {
+        const { decodeHeicToPreview } = await import('../engines/heicDecoder');
+        const info = await decodeHeicToPreview(file);
+        return {
+          metadata: {
+            width: info.width,
+            height: info.height,
+            hasExif: true,
+            previewUrl: info.previewUrl
+          }
+        };
+      } catch {
+        return { metadata: { hasExif: true } };
+      }
+    }
+
     const previewUrl = URL.createObjectURL(file);
     try {
       const dims = await new Promise<{ width: number; height: number }>((resolve, reject) => {

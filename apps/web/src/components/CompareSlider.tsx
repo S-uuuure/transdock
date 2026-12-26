@@ -41,10 +41,12 @@ export function CompareSlider({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between text-xs">
-        <span className="font-medium text-slate-700">画质对比滑块（左右拖动）</span>
+        <span className="font-medium text-slate-700 dark:text-slate-300">画质对比滑块（左右拖动）</span>
         <span
           className={`font-mono text-[11px] font-semibold ${
-            savingsPct >= 0 ? 'text-emerald-600' : 'text-amber-600'
+            savingsPct >= 0
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : 'text-amber-600 dark:text-amber-400'
           }`}
         >
           {savingsPct >= 0 ? `节省 ${savingsPct}%` : `增加 ${Math.abs(savingsPct)}%`}
@@ -55,7 +57,7 @@ export function CompareSlider({
         ref={containerRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        className="relative aspect-[16/10] w-full cursor-ew-resize select-none overflow-hidden rounded-xl border border-slate-200 bg-slate-900"
+        className="relative aspect-[16/10] w-full cursor-ew-resize select-none overflow-hidden rounded-xl border border-slate-200 bg-slate-900 dark:border-slate-700"
       >
         {/* Right / Bottom layer: Compressed */}
         <img

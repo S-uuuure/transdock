@@ -27,11 +27,14 @@ import {
   generateSamplePdf,
   generateSampleVideo
 } from './utils/sampleGenerator';
-import { processImageTask } from './engines/imageEngine';
-import { mergeImagesToPdf, processPdfTask } from './engines/pdfEngine';
-import { processMediaTask } from './engines/mediaEngine';
-import { processOfficeTask } from './engines/officeEngine';
-import { exportTasksAsZip, triggerBlobDownload } from './engines/zipExporter';
+import { copyImageBlobToClipboard, triggerBlobDownload } from './utils/download';
+import {
+  FFMPEG_VERSION,
+  cacheFfmpegCore,
+  clearFfmpegCoreCache,
+  getFfmpegVariant,
+  isFfmpegCoreCached
+} from './engines/ffmpegCache';
 import { TopBar } from './components/TopBar';
 import { DropZone, type SampleKind } from './components/DropZone';
 import { SmartRecommendBar } from './components/SmartRecommendBar';
@@ -40,16 +43,18 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { EngineDrawer } from './components/EngineDrawer';
 
 const STORAGE_KEY = 'transdock_engine_settings_v1';
+const THEME_STORAGE_KEY = 'transdock_theme';
 
 function createInitialSettings(): EngineSettings {
+  const variant = getFfmpegVariant();
   const defaultPkgs: EngineSettings['packages'] = {
     ffmpeg: {
       id: 'ffmpeg',
       name: 'FFmpeg.wasm 音视频引擎',
-      description: '全能音视频编码、码率压制、MOV/MKV 封装与 MP3 提取核心',
-      sizeLabel: '~25 MB',
-      sizeMB: 25,
-      version: '0.12.10-mt',
+      description: '全能音视频编码、码率压制、MOV/MKV 转 MP4 与原生 MP3 转换核心',
+      sizeLabel: '~31 MB',
+      sizeMB: 31,
+      version: `${FFMPEG_VERSION}-${variant}`,
       status: 'not-cached',
       progress: 0
     },
@@ -92,7 +97,7 @@ function createInitialSettings(): EngineSettings {
     gatewayUrl: saved.gatewayUrl ?? 'http://localhost:8080',
     gatewayStatus: 'unknown',
     packages: {
-      ffmpeg: { ...defaultPkgs.ffmpeg, ...(saved.packages?.ffmpeg ?? {}), progress: 0 },
+      ffmpeg: { ...defaultPkgs.ffmpeg, progress: 0 },
       zetaOffice: { ...defaultPkgs.zetaOffice, ...(saved.packages?.zetaOffice ?? {}), progress: 0 },
       cjkFonts: { ...defaultPkgs.cjkFonts, ...(saved.packages?.cjkFonts ?? {}), progress: 0 }
     }
@@ -114,6 +119,11 @@ export default function App() {
   const [loadingSample, setLoadingSample] = useState<SampleKind | null>(null);
   const [settings, setSettings] = useState<EngineSettings>(createInitialSettings);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+      ? 'dark'
+      : 'light'
+  );
 
   const dragDepthRef = useRef(0);
   const abortMapRef = useRef<Map<string, AbortController>>(new Map());
@@ -128,6 +138,46 @@ export default function App() {
     }, 3600);
   }, []);
 
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      document.documentElement.classList.toggle('dark', next === 'dark');
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Verify real Cache Storage status for FFmpeg.wasm on mount
+  useEffect(() => {
+    let active = true;
+    isFfmpegCoreCached().then(({ cached, variant, bytes }) => {
+      if (!active) return;
+      const actualMB = bytes > 0 ? Math.max(1, Math.round(bytes / (1024 * 1024))) : 31;
+      setSettings((s) => ({
+        ...s,
+        packages: {
+          ...s.packages,
+          ffmpeg: {
+            ...s.packages.ffmpeg,
+            version: `${FFMPEG_VERSION}-${variant}`,
+            sizeMB: cached ? actualMB : 31,
+            sizeLabel: cached ? `${actualMB} MB` : '~31 MB',
+            status: cached ? 'cached' : 'not-cached',
+            progress: cached ? 100 : 0,
+            cachedAt: cached ? s.packages.ffmpeg.cachedAt || '本地 Cache Storage' : undefined
+          }
+        }
+      }));
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Persist relevant engine settings
   useEffect(() => {
     try {
@@ -135,10 +185,6 @@ export default function App() {
         allowCloudOffice: settings.allowCloudOffice,
         gatewayUrl: settings.gatewayUrl,
         packages: {
-          ffmpeg: {
-            status: settings.packages.ffmpeg.status === 'cached' ? 'cached' : 'not-cached',
-            cachedAt: settings.packages.ffmpeg.cachedAt
-          },
           zetaOffice: {
             status: settings.packages.zetaOffice.status === 'cached' ? 'cached' : 'not-cached',
             cachedAt: settings.packages.zetaOffice.cachedAt
@@ -195,7 +241,6 @@ export default function App() {
       setTasks((prev) => [...created, ...prev]);
       setSelectedId(created[0].id);
 
-      // Probe metadata asynchronously for each file
       for (const item of created) {
         probeFileMetadata(item.file, item.category).then(({ metadata, pdfPages }) => {
           setTasks((prev) =>
@@ -289,7 +334,7 @@ export default function App() {
         if (kind === 'image') file = await generateSampleImage();
         else if (kind === 'audio') file = generateSampleAudio();
         else if (kind === 'video') file = await generateSampleVideo();
-        else if (kind === 'docx') file = generateSampleDocx();
+        else if (kind === 'docx') file = await generateSampleDocx();
         else file = await generateSamplePdf();
 
         await handleFilesAdded([file]);
@@ -302,13 +347,12 @@ export default function App() {
     [handleFilesAdded, pushToast]
   );
 
-  // Task execution engine dispatcher
+  // Task execution engine dispatcher (all heavy engines lazy-loaded on demand)
   const runTaskById = useCallback(
     async (id: string, overrideTask?: TaskItem) => {
       const target = overrideTask ?? tasksRef.current.find((t) => t.id === id);
       if (!target) return;
 
-      // Cancel any existing run on same task
       abortMapRef.current.get(id)?.abort();
       const controller = new AbortController();
       abortMapRef.current.set(id, controller);
@@ -321,7 +365,7 @@ export default function App() {
                 ...t,
                 status: 'processing',
                 progress: 4,
-                progressNote: '初始化本地处理管线...',
+                progressNote: '按需加载本地处理引擎...',
                 error: undefined
               }
             : t
@@ -343,6 +387,7 @@ export default function App() {
         let outputFiles: { name: string; blob: Blob }[] | undefined;
 
         if (target.category === 'image') {
+          const { processImageTask } = await import('./engines/imageEngine');
           const res = await processImageTask(
             target.file,
             target.imageOptions,
@@ -353,6 +398,7 @@ export default function App() {
           outputName = res.outputName;
           engineUsed = res.engineUsed;
         } else if (target.category === 'video' || target.category === 'audio') {
+          const { processMediaTask } = await import('./engines/mediaEngine');
           const res = await processMediaTask(
             target.file,
             target.mediaOptions,
@@ -365,6 +411,7 @@ export default function App() {
           outputName = res.outputName;
           engineUsed = res.engineUsed;
         } else if (target.category === 'pdf') {
+          const { processPdfTask } = await import('./engines/pdfEngine');
           const res = await processPdfTask(
             target.file,
             target.pdfOptions,
@@ -376,6 +423,7 @@ export default function App() {
           engineUsed = res.engineUsed;
           outputFiles = res.outputFiles;
         } else if (target.category === 'office') {
+          const { processOfficeTask } = await import('./engines/officeEngine');
           const res = await processOfficeTask(
             target.file,
             target.officeOptions,
@@ -484,17 +532,42 @@ export default function App() {
 
   const handleDownloadTask = useCallback(async (task: TaskItem) => {
     if (task.outputFiles && task.outputFiles.length > 1) {
+      const { exportTasksAsZip } = await import('./engines/zipExporter');
       await exportTasksAsZip([task]);
     } else if (task.outputBlob && task.outputName) {
       triggerBlobDownload(task.outputBlob, task.outputName);
     }
   }, []);
 
+  const handleExportZip = useCallback(async () => {
+    const { exportTasksAsZip } = await import('./engines/zipExporter');
+    await exportTasksAsZip(tasksRef.current);
+  }, []);
+
+  const handleCopyTaskImage = useCallback(
+    async (task: TaskItem): Promise<boolean> => {
+      if (!task.outputBlob) return false;
+      try {
+        await copyImageBlobToClipboard(task.outputBlob);
+        pushToast('已复制到剪贴板，可直接 Ctrl+V 粘贴发送', 'success');
+        return true;
+      } catch (err) {
+        pushToast(
+          err instanceof Error ? err.message : '复制失败，请使用「下载文件」',
+          'warn'
+        );
+        return false;
+      }
+    },
+    [pushToast]
+  );
+
   const handleMergeImagesToPdf = useCallback(async () => {
     const imgs = tasksRef.current.filter((t) => t.category === 'image');
     if (imgs.length < 2) return;
     try {
       pushToast(`正在将 ${imgs.length} 张图片排版合并为单份 PDF...`, 'info');
+      const { mergeImagesToPdf } = await import('./engines/pdfEngine');
       const pdfBlob = await mergeImagesToPdf(imgs.map((i) => i.file));
       triggerBlobDownload(pdfBlob, `TransDock-Merged-${imgs.length}p.pdf`);
       pushToast('合并成功，已触发下载！', 'success');
@@ -674,9 +747,77 @@ export default function App() {
     handleMergeImagesToPdf
   ]);
 
-  // Engine Drawer Handlers
+  // Engine Drawer Handlers (real Cache Storage for FFmpeg.wasm)
   const handleDownloadPackage = useCallback(
-    (id: OfflinePackageState['id']) => {
+    async (id: OfflinePackageState['id']) => {
+      if (id === 'ffmpeg') {
+        setSettings((s) => ({
+          ...s,
+          packages: {
+            ...s.packages,
+            ffmpeg: {
+              ...s.packages.ffmpeg,
+              status: 'downloading',
+              progress: 2,
+              progressNote: '连接 CDN 获取 FFmpeg.wasm 核心...'
+            }
+          }
+        }));
+
+        try {
+          const res = await cacheFfmpegCore((pct, note) => {
+            setSettings((s) => ({
+              ...s,
+              packages: {
+                ...s.packages,
+                ffmpeg: {
+                  ...s.packages.ffmpeg,
+                  status: 'downloading',
+                  progress: pct,
+                  progressNote: note
+                }
+              }
+            }));
+          });
+          const actualMB = Math.max(1, Math.round(res.bytes / (1024 * 1024)));
+          setSettings((s) => ({
+            ...s,
+            packages: {
+              ...s.packages,
+              ffmpeg: {
+                ...s.packages.ffmpeg,
+                version: `${FFMPEG_VERSION}-${res.variant}`,
+                sizeMB: actualMB,
+                sizeLabel: `${actualMB} MB`,
+                status: 'cached',
+                progress: 100,
+                progressNote: undefined,
+                cachedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false })
+              }
+            }
+          }));
+          pushToast('FFmpeg.wasm 已真实写入浏览器缓存，断网也可原生转码 MP3 / MP4！', 'success');
+        } catch (err) {
+          setSettings((s) => ({
+            ...s,
+            packages: {
+              ...s.packages,
+              ffmpeg: {
+                ...s.packages.ffmpeg,
+                status: 'not-cached',
+                progress: 0,
+                progressNote: undefined
+              }
+            }
+          }));
+          pushToast(
+            err instanceof Error ? err.message : 'FFmpeg.wasm 缓存失败，请重试',
+            'warn'
+          );
+        }
+        return;
+      }
+
       setSettings((s) => ({
         ...s,
         packages: {
@@ -713,12 +854,24 @@ export default function App() {
   );
 
   const handleClearPackage = useCallback(
-    (id: OfflinePackageState['id']) => {
+    async (id: OfflinePackageState['id']) => {
+      if (id === 'ffmpeg') {
+        await clearFfmpegCoreCache();
+        const { resetFfmpegInstance } = await import('./engines/mediaEngine');
+        resetFfmpegInstance();
+      }
       setSettings((s) => ({
         ...s,
         packages: {
           ...s.packages,
-          [id]: { ...s.packages[id], status: 'not-cached', progress: 0, cachedAt: undefined }
+          [id]: {
+            ...s.packages[id],
+            status: 'not-cached',
+            progress: 0,
+            progressNote: undefined,
+            cachedAt: undefined,
+            ...(id === 'ffmpeg' ? { sizeMB: 31, sizeLabel: '~31 MB' } : {})
+          }
         }
       }));
       pushToast('已清理该离线引擎包缓存', 'info');
@@ -775,20 +928,26 @@ export default function App() {
   );
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
+    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 transition-colors duration-150 dark:bg-slate-950 dark:text-slate-100">
       <TopBar
         settings={settings}
         onOpenDrawer={() => setDrawerOpen(true)}
         totalTasks={tasks.length}
+        theme={theme}
+        onToggleTheme={toggleTheme}
       />
 
       {/* Full-window drag overlay when files are already loaded */}
       {isDragging && tasks.length > 0 && (
-        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-blue-600/10 backdrop-blur-[2px]">
-          <div className="flex flex-col items-center rounded-2xl border-2 border-dashed border-blue-500 bg-white/95 px-10 py-8 shadow-xl">
-            <UploadCloud className="mb-2 h-10 w-10 text-blue-600" />
-            <p className="text-base font-semibold text-slate-900">松开鼠标即可加入处理队列</p>
-            <p className="mt-1 text-xs text-slate-500">支持混合格式，自动分组识别</p>
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-blue-600/10 backdrop-blur-[2px] dark:bg-blue-950/40">
+          <div className="flex flex-col items-center rounded-2xl border-2 border-dashed border-blue-500 bg-white/95 px-10 py-8 shadow-xl dark:bg-slate-900/95">
+            <UploadCloud className="mb-2 h-10 w-10 text-blue-600 dark:text-sky-400" />
+            <p className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              松开鼠标即可加入处理队列
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              支持混合格式，自动分组识别
+            </p>
           </div>
         </div>
       )}
@@ -804,7 +963,6 @@ export default function App() {
             onLoadSample={handleLoadSample}
           />
         ) : tasks.length === 1 ? (
-          /* Single-File Focused Flow: Clean Centered Adaptive Card */
           <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-3.5 py-2">
             <DropZone
               compact={true}
@@ -823,12 +981,12 @@ export default function App() {
               onUpdateOfficeOptions={updateOfficeOptions}
               onRunTask={(id) => runTaskById(id)}
               onDownloadTask={handleDownloadTask}
+              onCopyImage={handleCopyTaskImage}
               onRemoveTask={handleRemoveTask}
               onOpenDrawer={() => setDrawerOpen(true)}
             />
           </div>
         ) : (
-          /* Multi-File Batch Flow: Unified Queue + Adaptive Conversion Panel */
           <>
             <DropZone
               compact={true}
@@ -852,14 +1010,15 @@ export default function App() {
                   onCancelTask={handleCancelTask}
                   onRemoveTask={handleRemoveTask}
                   onDownloadTask={handleDownloadTask}
+                  onCopyImage={handleCopyTaskImage}
                   onRunAll={handleRunAll}
-                  onExportZip={() => exportTasksAsZip(tasks)}
+                  onExportZip={handleExportZip}
                   onMergeImagesToPdf={handleMergeImagesToPdf}
                   onClearAll={handleClearAll}
                 />
               </div>
 
-              <div className="lg:col-span-6 lg:sticky lg:top-[72px]">
+              <div className="lg:sticky lg:top-[72px] lg:col-span-6">
                 <InspectorPanel
                   task={selectedTask}
                   settings={settings}
@@ -870,6 +1029,7 @@ export default function App() {
                   onUpdateOfficeOptions={updateOfficeOptions}
                   onRunTask={(id) => runTaskById(id)}
                   onDownloadTask={handleDownloadTask}
+                  onCopyImage={handleCopyTaskImage}
                   onOpenDrawer={() => setDrawerOpen(true)}
                 />
               </div>
@@ -879,8 +1039,8 @@ export default function App() {
       </main>
 
       {/* Subtle Minimalist Footer */}
-      <footer className="border-t border-slate-200/70 bg-white/60 py-3">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 text-[11px] text-slate-400 sm:px-6">
+      <footer className="border-t border-slate-200/70 bg-white/60 py-3 dark:border-slate-800/80 dark:bg-slate-900/60">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 text-[11px] text-slate-400 sm:px-6 dark:text-slate-500">
           <span>TransDock · 隐私优先的全能本地文件转换与压制工作台</span>
           <span className="font-mono">
             COOP/COEP: {settings.crossOriginIsolated ? 'Isolated' : 'Standard'} · PWA Ready ·
@@ -913,15 +1073,21 @@ export default function App() {
             key={toast.id}
             className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-lg backdrop-blur-md ${
               toast.tone === 'success'
-                ? 'border-emerald-200 bg-emerald-50/95 text-emerald-900'
+                ? 'border-emerald-200 bg-emerald-50/95 text-emerald-900 dark:border-emerald-800/80 dark:bg-emerald-950/90 dark:text-emerald-200'
                 : toast.tone === 'warn'
-                ? 'border-amber-200 bg-amber-50/95 text-amber-900'
-                : 'border-slate-200 bg-white/95 text-slate-800'
+                ? 'border-amber-200 bg-amber-50/95 text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/90 dark:text-amber-200'
+                : 'border-slate-200 bg-white/95 text-slate-800 dark:border-slate-700 dark:bg-slate-900/95 dark:text-slate-100'
             }`}
           >
-            {toast.tone === 'success' && <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
-            {toast.tone === 'warn' && <AlertTriangle className="h-4 w-4 text-amber-600" />}
-            {toast.tone === 'info' && <Info className="h-4 w-4 text-blue-600" />}
+            {toast.tone === 'success' && (
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            )}
+            {toast.tone === 'warn' && (
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            )}
+            {toast.tone === 'info' && (
+              <Info className="h-4 w-4 text-blue-600 dark:text-sky-400" />
+            )}
             <span>{toast.message}</span>
           </div>
         ))}

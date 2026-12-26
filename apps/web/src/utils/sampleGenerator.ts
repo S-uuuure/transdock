@@ -1,6 +1,3 @@
-import { zipSync, strToU8 } from 'fflate';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-
 /**
  * 1. Generate a crisp high-resolution sample image (PNG ~1.5-2.2MB with fine texture)
  * so the user immediately sees dramatic target-size compression & interactive before/after slider.
@@ -190,7 +187,8 @@ export async function generateSampleVideo(): Promise<File> {
  * 3. Generate a real, valid OpenXML .docx file in memory using fflate
  * so docx-preview renders it natively and Gotenberg/ZetaJS can also consume it.
  */
-export function generateSampleDocx(): File {
+export async function generateSampleDocx(): Promise<File> {
+  const { zipSync, strToU8 } = await import('fflate');
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -279,6 +277,7 @@ export function generateSampleDocx(): File {
  * 4. Generate a 4-page vector/mixed sample PDF using pdf-lib for instant PDF workbench testing.
  */
 export async function generateSamplePdf(): Promise<File> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.HelveticaBold);
   const bodyFont = await doc.embedFont(StandardFonts.Helvetica);

@@ -40,6 +40,26 @@ export default defineConfig({
       'Cross-Origin-Embedder-Policy': 'require-corp'
     }
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\') || id.includes('scheduler')) {
+              return 'vendor-react';
+            }
+            if (id.includes('lucide-react')) return 'vendor-icons';
+            if (id.includes('pdfjs-dist')) return 'engine-pdfjs';
+            if (id.includes('pdf-lib')) return 'engine-pdflib';
+            if (id.includes('docx-preview') || id.includes('jszip')) return 'engine-docx';
+            if (id.includes('@ffmpeg')) return 'engine-ffmpeg';
+            if (id.includes('libheif-js')) return 'engine-heif';
+            if (id.includes('fflate')) return 'vendor-fflate';
+          }
+        }
+      }
+    }
+  },
   optimizeDeps: {
     exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util']
   }

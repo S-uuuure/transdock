@@ -1,5 +1,8 @@
 import { zipSync } from 'fflate';
 import type { TaskItem } from '../types';
+import { triggerBlobDownload } from '../utils/download';
+
+export { triggerBlobDownload };
 
 export async function exportTasksAsZip(tasks: TaskItem[]): Promise<void> {
   const completed = tasks.filter((t) => t.status === 'done' && (t.outputBlob || t.outputFiles?.length));
@@ -39,15 +42,4 @@ export async function exportTasksAsZip(tasks: TaskItem[]): Promise<void> {
   ).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
 
   triggerBlobDownload(blob, `TransDock-Batch-${stamp}.zip`);
-}
-
-export function triggerBlobDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

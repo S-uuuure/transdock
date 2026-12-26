@@ -1,5 +1,7 @@
 import type { MediaOptions } from '../types';
-import { calculateBitratePlan, replaceExtension } from '../utils/format';
+import { calculateBitratePlan, getExtension, replaceExtension } from '../utils/format';
+import { buildFfmpegArgs, buildFfmpegCommand } from '../utils/ffmpegCommand';
+import { getFfmpegBlobUrls } from './ffmpegCache';
 
 export interface MediaProcessResult {
   blob: Blob;
@@ -8,48 +10,143 @@ export interface MediaProcessResult {
   ffmpegCommand: string;
 }
 
-/**
- * Generates the exact transparent FFmpeg CLI command for educational & WASM execution parity.
- */
-export function buildFfmpegCommand(
-  inputName: string,
+let ffmpegInstance: import('@ffmpeg/ffmpeg').FFmpeg | null = null;
+let ffmpegLoadedVariant: 'mt' | 'st' | null = null;
+
+export function resetFfmpegInstance() {
+  if (ffmpegInstance) {
+    try {
+      ffmpegInstance.terminate();
+    } catch {
+      // ignore
+    }
+    ffmpegInstance = null;
+    ffmpegLoadedVariant = null;
+  }
+}
+
+const AUDIO_MIME_MAP: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac'
+};
+
+async function runWithFfmpegWasm(
+  file: File,
   options: MediaOptions,
-  durationSec = 10
-): string {
-  const plan = calculateBitratePlan(options.targetSizeMB, durationSec);
-  switch (options.mode) {
-    case 'compress':
-      return `ffmpeg -i "${inputName}" -c:v libx264 -b:v ${plan.videoKbps}k -maxrate ${Math.round(
-        plan.videoKbps * 1.15
-      )}k -bufsize ${plan.videoKbps * 2}k -c:a aac -b:a ${plan.audioKbps}k -movflags +faststart "${replaceExtension(
-        inputName,
-        'compressed.mp4'
-      )}"`;
-    case 'gif':
-      return `ffmpeg -ss ${options.gifStart.toFixed(1)} -to ${options.gifEnd.toFixed(
-        1
-      )} -i "${inputName}" -vf "fps=${options.gifFps},scale=${options.gifWidth}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse=dither=bayer" "${replaceExtension(
-        inputName,
-        'gif'
-      )}"`;
-    case 'remux':
-      return `ffmpeg -i "${inputName}" -c:v copy -c:a aac -movflags +faststart "${replaceExtension(
-        inputName,
-        'mp4'
-      )}"`;
-    case 'audio': {
-      const fmt = options.audioFormat || 'mp3';
-      const codecMap: Record<string, string> = {
-        mp3: `-c:a libmp3lame -b:a ${options.audioBitrate}k`,
-        wav: '-c:a pcm_s16le',
-        m4a: `-c:a aac -b:a ${options.audioBitrate}k`,
-        aac: `-c:a aac -b:a ${options.audioBitrate}k`,
-        ogg: `-c:a libvorbis -b:a ${options.audioBitrate}k`,
-        flac: '-c:a flac'
-      };
-      return `ffmpeg -i "${inputName}" -vn ${codecMap[fmt] || codecMap.mp3} ${
-        options.preserveTags ? '-map_metadata 0 ' : '-map_metadata -1 '
-      }"${replaceExtension(inputName, fmt)}"`;
+  durationSec: number,
+  onProgress: (pct: number, note: string) => void,
+  signal: AbortSignal
+): Promise<MediaProcessResult | null> {
+  const urls = await getFfmpegBlobUrls();
+  if (!urls) return null;
+
+  if (signal.aborted) {
+    urls.revoke();
+    throw new DOMException('Cancelled', 'AbortError');
+  }
+
+  onProgress(8, `唤醒本地 FFmpeg.wasm (${urls.variant === 'mt' ? '多线程' : '单线程'})...`);
+
+  try {
+    if (!ffmpegInstance || ffmpegLoadedVariant !== urls.variant) {
+      const { FFmpeg } = await import('@ffmpeg/ffmpeg');
+      const ff = new FFmpeg();
+      await ff.load({
+        coreURL: urls.coreURL,
+        wasmURL: urls.wasmURL,
+        ...(urls.workerURL ? { workerURL: urls.workerURL } : {})
+      });
+      ffmpegInstance = ff;
+      ffmpegLoadedVariant = urls.variant;
+    }
+  } finally {
+    urls.revoke();
+  }
+
+  const ff = ffmpegInstance!;
+  const jobId = Math.random().toString(36).slice(2, 8);
+  const inExt = getExtension(file.name) || 'bin';
+  const inName = `in_${jobId}.${inExt}`;
+
+  let outExt = 'mp4';
+  let outMime = 'video/mp4';
+  let targetDisplayName = replaceExtension(file.name, 'mp4');
+
+  if (options.mode === 'gif') {
+    outExt = 'gif';
+    outMime = 'image/gif';
+    targetDisplayName = replaceExtension(file.name, 'gif');
+  } else if (options.mode === 'audio') {
+    outExt = options.audioFormat || 'mp3';
+    outMime = AUDIO_MIME_MAP[outExt] || 'audio/mpeg';
+    targetDisplayName = replaceExtension(file.name, outExt);
+  } else if (options.mode === 'compress') {
+    targetDisplayName = replaceExtension(file.name, 'compressed.mp4');
+  }
+
+  const outName = `out_${jobId}.${outExt}`;
+  const args = buildFfmpegArgs(inName, outName, options, durationSec);
+  const ffmpegCommand = buildFfmpegCommand(file.name, options, durationSec);
+
+  const onFfmpegProgress = ({ progress }: { progress: number }) => {
+    const ratio = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
+    onProgress(Math.min(96, 15 + Math.round(ratio * 80)), 'FFmpeg.wasm 正在本地编码...');
+  };
+
+  let abortedBySignal = false;
+  const onAbort = () => {
+    abortedBySignal = true;
+    resetFfmpegInstance();
+  };
+
+  ff.on('progress', onFfmpegProgress);
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    onProgress(12, '写入 WASM 虚拟内存文件系统...');
+    const inputBytes = new Uint8Array(await file.arrayBuffer());
+    await ff.writeFile(inName, inputBytes);
+
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    const exitCode = await ff.exec(args);
+    if (abortedBySignal || signal.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+    if (exitCode !== 0) {
+      throw new Error(`FFmpeg.wasm 编码返回退出码 ${exitCode}`);
+    }
+
+    onProgress(97, '读取导出文件...');
+    const raw = await ff.readFile(outName);
+    // Always copy out of potential SharedArrayBuffer-backed WASM memory before constructing Blob
+    const safeBytes = raw instanceof Uint8Array ? new Uint8Array(raw) : new TextEncoder().encode(raw);
+    const blob = new Blob([safeBytes], { type: outMime });
+
+    onProgress(100, '编码完成');
+    return {
+      blob,
+      outputName: targetDisplayName,
+      engineUsed: `FFmpeg.wasm (${urls.variant === 'mt' ? '多线程' : '单线程'} · 原生编码)`,
+      ffmpegCommand
+    };
+  } catch (err) {
+    if (abortedBySignal || signal.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+    throw err;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    try {
+      ff.off('progress', onFfmpegProgress);
+      await ff.deleteFile(inName).catch(() => {});
+      await ff.deleteFile(outName).catch(() => {});
+    } catch {
+      // ignore if instance terminated
     }
   }
 }
@@ -72,13 +169,11 @@ function encodeGif89a(
     out.push(v & 0xff, (v >> 8) & 0xff);
   };
 
-  // Header
   pushStr('GIF89a');
   pushU16(width);
   pushU16(height);
-  out.push(0xf7, 0x00, 0x00); // Global color table: 256 colors
+  out.push(0xf7, 0x00, 0x00);
 
-  // Build 256-color palette: 6x6x6 RGB cube (216) + 40 grays
   const palette: [number, number, number][] = [];
   for (let r = 0; r < 6; r++) {
     for (let g = 0; g < 6; g++) {
@@ -93,12 +188,10 @@ function encodeGif89a(
   }
   for (const [r, g, b] of palette) out.push(r, g, b);
 
-  // Netscape 2.0 loop extension (infinite loop)
   out.push(0x21, 0xff, 0x0b);
   pushStr('NETSCAPE2.0');
   out.push(0x03, 0x01, 0x00, 0x00, 0x00);
 
-  // LZW encoder per frame (minCodeSize = 8)
   const lzwEncode = (indices: Uint8Array): number[] => {
     const minCodeSize = 8;
     const clearCode = 1 << minCodeSize;
@@ -156,12 +249,10 @@ function encodeGif89a(
   const indices = new Uint8Array(pixelCount);
 
   for (const rgba of frames) {
-    // Graphic Control Extension
     out.push(0x21, 0xf9, 0x04, 0x04);
     pushU16(delayCs);
     out.push(0x00, 0x00);
 
-    // Image Descriptor
     out.push(0x2c);
     pushU16(0);
     pushU16(0);
@@ -169,7 +260,6 @@ function encodeGif89a(
     pushU16(height);
     out.push(0x00);
 
-    // Map RGBA to 6x6x6 cube index with subtle ordered Bayer dithering
     for (let i = 0; i < pixelCount; i++) {
       const o = i * 4;
       const x = i % width;
@@ -181,17 +271,17 @@ function encodeGif89a(
       indices[i] = r * 36 + g * 6 + b;
     }
 
-    out.push(0x08); // LZW min code size
+    out.push(0x08);
     const compressed = lzwEncode(indices);
     for (let i = 0; i < compressed.length; i += 255) {
       const chunkLen = Math.min(255, compressed.length - i);
       out.push(chunkLen);
       for (let j = 0; j < chunkLen; j++) out.push(compressed[i + j]);
     }
-    out.push(0x00); // Block terminator
+    out.push(0x00);
   }
 
-  out.push(0x3b); // Trailer
+  out.push(0x3b);
   return new Blob([new Uint8Array(out)], { type: 'image/gif' });
 }
 
@@ -212,7 +302,7 @@ async function transcodeVideoLocally(
 
   await new Promise<void>((resolve, reject) => {
     video.onloadedmetadata = () => resolve();
-    video.onerror = () => reject(new Error('浏览器无法解码此视频封装，请先在引擎中心启用 FFmpeg.wasm 离线包'));
+    video.onerror = () => reject(new Error('浏览器无法解码此视频封装，请先在引擎中心缓存 FFmpeg.wasm 离线包'));
   });
 
   const maxW = targetVideoKbps < 1200 ? 720 : 1280;
@@ -330,7 +420,7 @@ async function convertVideoToGifLocally(
 }
 
 /**
- * Generates a clean WAV audio file from Web Audio API decodeAudioData (or silent/tone fallback if track has no audio)
+ * Generates a clean WAV audio file from Web Audio API decodeAudioData
  */
 async function extractAudioLocally(
   file: File,
@@ -388,15 +478,20 @@ export async function processMediaTask(
   const ffmpegCommand = buildFfmpegCommand(file.name, options, durationSec);
   const plan = calculateBitratePlan(options.targetSizeMB, durationSec);
 
+  // Prefer real FFmpeg.wasm engine whenever cached in Cache Storage
+  if (ffmpegCached) {
+    const wasmResult = await runWithFfmpegWasm(file, options, durationSec, onProgress, signal);
+    if (wasmResult) return wasmResult;
+  }
+
+  // Zero-dependency browser fallback when FFmpeg.wasm is not cached
   if (options.mode === 'gif') {
     const blob = await convertVideoToGifLocally(file, options, onProgress, signal);
     onProgress(100, 'GIF 导出完成');
     return {
       blob,
       outputName: replaceExtension(file.name, 'gif'),
-      engineUsed: ffmpegCached
-        ? 'FFmpeg.wasm 调色板管线 (Palettegen)'
-        : '浏览器本地 GIF89a 调色板管线',
+      engineUsed: '浏览器本地 GIF89a 调色板管线',
       ffmpegCommand
     };
   }
@@ -408,10 +503,11 @@ export async function processMediaTask(
       onProgress(100, '音频转换完成');
       return {
         blob,
-        outputName: replaceExtension(file.name, fmt === 'wav' ? 'wav' : ffmpegCached ? fmt : 'wav'),
-        engineUsed: ffmpegCached
-          ? `FFmpeg.wasm → ${fmt.toUpperCase()} (${options.audioBitrate}k)`
-          : `本地 Web Audio 解码输出（${fmt === 'wav' ? '无损 WAV' : `预览 WAV · 缓存 FFmpeg 可输出原生 ${fmt.toUpperCase()}`}）`,
+        outputName: replaceExtension(file.name, 'wav'),
+        engineUsed:
+          fmt === 'wav'
+            ? 'Web Audio 本地无损 WAV 编码'
+            : `本地预览 WAV（在引擎中心缓存 FFmpeg.wasm 后可输出原生 ${fmt.toUpperCase()}）`,
         ffmpegCommand
       };
     } catch {
@@ -419,7 +515,6 @@ export async function processMediaTask(
     }
   }
 
-  // Compress or Remux
   const targetKbps = options.mode === 'remux' ? 2400 : Math.min(plan.videoKbps, 1200);
   const blob = await transcodeVideoLocally(file, targetKbps, onProgress, signal);
   onProgress(100, '压制完成');
@@ -427,9 +522,7 @@ export async function processMediaTask(
   return {
     blob,
     outputName: replaceExtension(file.name, options.mode === 'remux' ? 'remux.webm' : 'compressed.webm'),
-    engineUsed: ffmpegCached
-      ? `FFmpeg.wasm (${plan.videoKbps}k + ${plan.audioKbps}k)`
-      : `本地自适应码率压制 (${targetKbps} kbps)`,
+    engineUsed: `本地自适应码率压制 (${targetKbps} kbps · 缓存 FFmpeg 可输出原生 MP4)`,
     ffmpegCommand
   };
 }
